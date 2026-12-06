@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from .config import AppConfig, Zone
-from .perception import PerceptionPipeline
+from .perception import PerceptionPipeline, PersonDetector
 
 RAW = "assets/raw"
 LABELS = os.path.join(RAW, "labels.json")
@@ -39,6 +39,7 @@ def run_eval():
     with open(LABELS) as f:
         labels = json.load(f)
     cfg = AppConfig()
+    detector = PersonDetector.from_config(cfg.perception)
     results = {
         "det_tp": 0, "det_fp": 0, "det_fn": 0,
         "hat_tp": 0, "hat_fp": 0, "hat_tn": 0, "hat_fn": 0,
@@ -57,7 +58,7 @@ def run_eval():
         else:
             zones = [Zone(name=n, polygon=p, restricted=True)
                      for n, p in zone_cfg.items()]
-        pipe = PerceptionPipeline(cfg, zones)
+        pipe = PerceptionPipeline(cfg, zones, detector=detector)
         t0 = time.perf_counter()
         detections, tracks, motion = pipe.process(img, 0)
         dt = (time.perf_counter() - t0) * 1000

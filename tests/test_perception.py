@@ -2,9 +2,10 @@
 import cv2
 import numpy as np
 
-from siteguard.config import PerceptionConfig, Zone
+from siteguard.config import AppConfig, PerceptionConfig, Zone
 from siteguard.perception import (
-    CentroidTracker, Detection, HardhatClassifier, MotionEstimator, ZoneChecker,
+    CentroidTracker, Detection, HardhatClassifier, MotionEstimator,
+    PerceptionPipeline, ZoneChecker,
 )
 
 
@@ -70,6 +71,25 @@ def test_tracker_expires_stale():
     tr.update([], 2)
     remaining = tr.update([], 5)
     assert remaining == [] and tr.tracks == {}
+
+
+def test_pipelines_share_detector_without_sharing_still_state():
+    class Detector:
+        def detect(self, frame):
+            return [Detection(bbox=(0, 0, 100, 200))]
+
+    cfg = AppConfig()
+    detector = Detector()
+    first = PerceptionPipeline(cfg, [], detector=detector)
+    second = PerceptionPipeline(cfg, [], detector=detector)
+    assert first.detector is second.detector is detector
+
+    frame = head_roi_with_helmet()
+    first.process(frame, 0)
+    assert second.flow.prev_gray is None
+    _, tracks, motion = second.process(frame, 0)
+    assert [(track.track_id, track.frames_seen) for track in tracks] == [(1, 1)]
+    assert motion == 0.0
 
 
 def test_motion_estimator_zero_on_identical():

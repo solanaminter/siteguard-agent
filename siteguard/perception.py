@@ -78,6 +78,11 @@ class PersonDetector:
         self.net = net
         self._grids, self._strides = self._make_grids(input_size)
 
+    @classmethod
+    def from_config(cls, cfg: PerceptionConfig):
+        return cls(model_path=cfg.model_path, conf_thresh=cfg.dnn_conf_thresh,
+                   nms_thresh=cfg.dnn_nms_thresh, input_size=cfg.dnn_input_size)
+
     def _forward(self, blob: np.ndarray) -> np.ndarray:
         """Run the ONNX graph. Overridable so alternate runtimes
         (e.g. ONNX Runtime with a CUDA execution provider) can be
@@ -103,7 +108,7 @@ class PersonDetector:
         ratio = min(size / rgb.shape[0], size / rgb.shape[1])
         resized = cv2.resize(
             rgb, (int(rgb.shape[1] * ratio), int(rgb.shape[0] * ratio))
-        ).astype(np.float32)
+        )
         padded[: resized.shape[0], : resized.shape[1]] = resized
         return padded, ratio
 
@@ -111,10 +116,10 @@ class PersonDetector:
         h, w = frame.shape[:2]
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         padded, ratio = self._letterbox(rgb)
-        blob = np.transpose(padded, (2, 0, 1))[np.newaxis].astype(np.float32)
+        blob = np.transpose(padded, (2, 0, 1))[np.newaxis]
         out = self._forward(blob)
 
-        dets = out.copy()
+        dets = out[:, :4].copy()
         dets[:, 0:2] = (dets[:, 0:2] + self._grids) * self._strides[:, None]
         dets[:, 2:4] = np.exp(np.clip(dets[:, 2:4], -10, 10)) * self._strides[:, None]
 
@@ -123,7 +128,7 @@ class PersonDetector:
         boxes_xywh[:, 1] = dets[:, 1] - dets[:, 3] / 2.0
         boxes_xywh[:, 2:4] = dets[:, 2:4]
 
-        scores = dets[:, 4:5] * dets[:, 5:]  # objectness * class score
+        scores = out[:, 4:5] * out[:, 5:]  # objectness * class score
         max_scores = np.amax(scores, axis=1)
         max_ids = np.argmax(scores, axis=1)
 
@@ -364,13 +369,8 @@ class CentroidTracker:
 class PerceptionPipeline:
     """One-call perception: detect -> classify PPE -> zone check -> track."""
 
-    def __init__(self, cfg, zones):
-        self.detector = PersonDetector(
-            model_path=cfg.perception.model_path,
-            conf_thresh=cfg.perception.dnn_conf_thresh,
-            nms_thresh=cfg.perception.dnn_nms_thresh,
-            input_size=cfg.perception.dnn_input_size,
-        )
+    def __init__(self, cfg, zones, *, detector: PersonDetector | None = None):
+        self.detector = PersonDetector.from_config(cfg.perception) if detector is None else detector
         self.hardhat = HardhatClassifier(cfg.perception)
         self.zones = ZoneChecker(zones)
         self.flow = MotionEstimator()

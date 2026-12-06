@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from .config import AppConfig
-from .perception import PerceptionPipeline
+from .perception import PerceptionPipeline, PersonDetector
 
 DATA_DIR = "eval-data/hf-hardhat"
 
@@ -42,6 +42,7 @@ def run_eval(data_dir=DATA_DIR):
     img_by_id = {i["id"]: i for i in coco["images"]}
 
     cfg = AppConfig()
+    detector = PersonDetector.from_config(cfg.perception)
     hat_tp = hat_fp = hat_tn = hat_fn = 0
     covered = total_heads = 0
     unmatched_dets = 0
@@ -54,7 +55,7 @@ def run_eval(data_dir=DATA_DIR):
         path = os.path.join(img_dir, os.path.basename(meta["file_name"]))
         img = cv2.imread(path)
         assert img is not None, f"missing {path}"
-        pipe = PerceptionPipeline(cfg, cfg.zones)  # fresh: no cross-image state
+        pipe = PerceptionPipeline(cfg, cfg.zones, detector=detector)
         t0 = time.perf_counter()
         detections, _, _ = pipe.process(img, 0)
         dt = (time.perf_counter() - t0) * 1000
