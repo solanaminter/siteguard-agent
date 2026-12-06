@@ -3,13 +3,16 @@
 Run locally:
     uvicorn siteguard.app:app --host 0.0.0.0 --port 8000
 """
+import asyncio
 import json
 import os
+import shutil
 import tempfile
 import uuid
 
 import cv2
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .agent import SafetyAgent
@@ -30,6 +33,7 @@ log = JsonLogger()
 app = FastAPI(title="SiteGuard Agent", version="1.0.0")
 
 _agents: dict[str, SafetyAgent] = {}
+_state_lock = asyncio.Lock()
 
 
 def get_agent(session: str) -> SafetyAgent:
@@ -74,6 +78,11 @@ def health():
 async def analyze_image(file: UploadFile = File(...),
                         session: str = Form("default")):
     data = await file.read()
+    async with _state_lock:
+        return await run_in_threadpool(_analyze_image, data, session)
+
+
+def _analyze_image(data, session):
     arr = cv2.imdecode(__import__("numpy").frombuffer(data, __import__("numpy").uint8),
                        cv2.IMREAD_COLOR)
     if arr is None:
@@ -105,26 +114,39 @@ async def analyze_video(file: UploadFile = File(...),
                         session: str = Form("default"),
                         max_frames: int = Form(240),
                         stride: int = Form(2)):
-    tmp = tempfile.mktemp(suffix=".mp4")
-    with open(tmp, "wb") as f:
-        f.write(await file.read())
+    async with _state_lock:
+        return await run_in_threadpool(_analyze_video_upload, file.file, session,
+                                       max_frames, stride)
+
+
+def _analyze_video_upload(file, session, max_frames, stride):
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "input.mp4")
+        with open(path, "wb") as destination:
+            shutil.copyfileobj(file, destination, length=1024 * 1024)
+        return _analyze_video(path, session, max_frames, stride)
+
+
+def _analyze_video(tmp, session, max_frames, stride):
     cap = cv2.VideoCapture(tmp)
     agent = get_agent(session)
     n = 0
     frames = []
-    while n < max_frames:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        n += 1
-        if n % stride:
-            continue
-        frame = cv2.resize(frame, (cfg.frame_width,
-                                   int(frame.shape[0] * cfg.frame_width / frame.shape[1])))
-        detections, tracks, motion = pipeline.process(frame, n)
-        agent.observe(tracks, n, frame_image=frame)
-        frames.append((frame, detections, tracks))
-    cap.release()
+    try:
+        while n < max_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            n += 1
+            if n % stride:
+                continue
+            frame = cv2.resize(frame, (cfg.frame_width,
+                                       int(frame.shape[0] * cfg.frame_width / frame.shape[1])))
+            detections, tracks, motion = pipeline.process(frame, n)
+            agent.observe(tracks, n, frame_image=frame)
+            frames.append((frame, detections, tracks))
+    finally:
+        cap.release()
     # Render annotated video.
     out = f"/tmp/siteguard_{uuid.uuid4().hex}.mp4"
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -145,41 +167,45 @@ async def analyze_video(file: UploadFile = File(...),
 
 
 @app.get("/api/incidents")
-def list_incidents(session: str = "default"):
-    agent = get_agent(session)
-    return {"incidents": [_incident_dict(i) for i in agent.incidents.values()],
-            "pending": [i.incident_id for i in agent.pending()]}
+async def list_incidents(session: str = "default"):
+    async with _state_lock:
+        agent = get_agent(session)
+        return {"incidents": [_incident_dict(i) for i in agent.incidents.values()],
+                "pending": [i.incident_id for i in agent.pending()]}
 
 
 @app.post("/api/incidents/{incident_id}/approve")
-def approve_incident(incident_id: str, session: str = "default",
-                     reviewer: str = "safety-officer"):
-    agent = get_agent(session)
-    inc = agent.approve(incident_id, reviewer=reviewer)
-    if not inc:
-        raise HTTPException(404, "incident not found or not pending")
-    log.info("incident_approved", incident_id=incident_id, reviewer=reviewer)
-    return {"incident": _incident_dict(inc)}
+async def approve_incident(incident_id: str, session: str = "default",
+                           reviewer: str = "safety-officer"):
+    async with _state_lock:
+        agent = get_agent(session)
+        inc = agent.approve(incident_id, reviewer=reviewer)
+        if not inc:
+            raise HTTPException(404, "incident not found or not pending")
+        log.info("incident_approved", incident_id=incident_id, reviewer=reviewer)
+        return {"incident": _incident_dict(inc)}
 
 
 @app.post("/api/incidents/{incident_id}/reject")
-def reject_incident(incident_id: str, session: str = "default",
-                    reviewer: str = "safety-officer", reason: str = ""):
-    agent = get_agent(session)
-    inc = agent.reject(incident_id, reviewer=reviewer, reason=reason)
-    if not inc:
-        raise HTTPException(404, "incident not found or not pending")
-    log.info("incident_rejected", incident_id=incident_id, reviewer=reviewer)
-    return {"incident": _incident_dict(inc)}
+async def reject_incident(incident_id: str, session: str = "default",
+                          reviewer: str = "safety-officer", reason: str = ""):
+    async with _state_lock:
+        agent = get_agent(session)
+        inc = agent.reject(incident_id, reviewer=reviewer, reason=reason)
+        if not inc:
+            raise HTTPException(404, "incident not found or not pending")
+        log.info("incident_rejected", incident_id=incident_id, reviewer=reviewer)
+        return {"incident": _incident_dict(inc)}
 
 
 @app.get("/api/trace")
-def get_trace(session: str = "default", event: str | None = None):
-    agent = get_agent(session)
-    trace = agent.trace
-    if event:
-        trace = [e for e in trace if e["event"] == event]
-    return {"trace": trace, "count": len(trace)}
+async def get_trace(session: str = "default", event: str | None = None):
+    async with _state_lock:
+        agent = get_agent(session)
+        trace = agent.trace
+        if event:
+            trace = [e for e in trace if e["event"] == event]
+        return {"trace": trace, "count": len(trace)}
 
 
 DASHBOARD_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
@@ -203,16 +229,20 @@ pre{background:#0d1117;padding:12px;border-radius:6px;overflow:auto;font-size:12
 <div class="card"><h3>Agent trace (decision changes)</h3><pre id="trace"></pre></div>
 <script>
 async function load(){
-  const r=await fetch('/api/incidents'); const j=await r.json();
-  document.getElementById('incidents').innerHTML=j.incidents.map(i=>
+  await Promise.all([
+    fetch('/api/incidents').then(r=>r.json()).then(j=>{
+      document.getElementById('incidents').innerHTML=j.incidents.map(i=>
    `<div class="card"><span class="badge ${i.status}">${i.status}</span>
     <b>${i.incident_id}</b> track #${i.track_id} &mdash; severity ${i.severity}<br>
     kinds: ${i.kinds.join(', ')}<br>
     <button onclick="review('${i.incident_id}','approve')">Approve &amp; alert</button>
     <button class="reject" onclick="review('${i.incident_id}','reject')">Reject</button>
     ${i.evidence?`<br>evidence: ${i.evidence}`:''}</div>`).join('')||'<i>none</i>';
-  const t=await fetch('/api/trace?event=decision_change'); const tj=await t.json();
-  document.getElementById('trace').textContent=JSON.stringify(tj.trace,null,1);
+    }),
+    fetch('/api/trace?event=decision_change').then(r=>r.json()).then(tj=>{
+      document.getElementById('trace').textContent=JSON.stringify(tj.trace,null,1);
+    })
+  ]);
 }
 async function review(id,how){
   await fetch(`/api/incidents/${id}/${how}`,{method:'POST'}); load();
